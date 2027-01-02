@@ -1,0 +1,293 @@
+name: Android Auto Build
+
+on:
+  push:
+    branches: [ "main" ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Build Web Assets & Sync to Android
+        run: |
+          set -e
+          mkdir -p app/src/main/assets
+          if [ -f "web_src/package.json" ]; then
+            WLOG="${GITHUB_WORKSPACE:-$PWD}/gradle_build.log"
+            touch "$WLOG"
+            cd web_src
+            HAS_BUILD=$(node -e "try{const p=require('./package.json');process.exit(p.scripts&&p.scripts.build?'0':'1')}catch{process.exit(1)}" && echo "1" || echo "0")
+            BUILD_OK=1
+            if [ "$HAS_BUILD" = "1" ]; then
+              if [ -f package-lock.json ]; then
+                (npm ci --legacy-peer-deps || npm install --legacy-peer-deps || npm install) 2>&1 | tee -a "$WLOG"
+              else
+                (npm install --legacy-peer-deps || npm install) 2>&1 | tee -a "$WLOG"
+              fi
+              set -o pipefail
+              if ! CI=false npm run build 2>&1 | tee -a "$WLOG"; then
+                echo "::warning::npm run build failed; checking for prebuilt output..."
+                BUILD_OK=0
+              fi
+            fi
+            cd ..
+            OUT_DIR=""
+            for d in web_src/dist web_src/build web_src/out web_src/.output/public web_src/www web_src/public; do
+              if [ -f "$d/index.html" ]; then OUT_DIR="$d"; break; fi
+            done
+            if [ "$BUILD_OK" = "0" ] && [ -z "$OUT_DIR" ]; then
+              echo "::error::Web build failed and no prebuilt index.html was found."
+              tail -n 35 "$WLOG"
+              exit 1
+            fi
+            if [ -z "$OUT_DIR" ] && [ -f "web_src/index.html" ]; then
+              OUT_DIR="web_src"
+            fi
+            if [ -z "$OUT_DIR" ]; then
+              echo "::error::No index.html found in web_src/dist, build, out, or root."
+              exit 1
+            fi
+            rm -rf app/src/main/assets/*
+            cp -rf "$OUT_DIR"/. app/src/main/assets/
+            if [ "$OUT_DIR" = "web_src" ]; then
+              rm -rf app/src/main/assets/node_modules app/src/main/assets/.git app/src/main/assets/package.json app/src/main/assets/package-lock.json || true
+            else
+              rm -rf app/src/main/assets/node_modules app/src/main/assets/.git app/src/main/assets/src app/src/main/assets/package.json app/src/main/assets/package-lock.json || true
+            fi
+          fi
+          if [ ! -f "app/src/main/assets/index.html" ]; then
+            echo "::error::app/src/main/assets/index.html is missing."
+            exit 1
+          fi
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          java-version: '21'
+          distribution: 'temurin'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Accept Android SDK Licenses
+        run: |
+          SDKM=$(find "${ANDROID_HOME:-$ANDROID_SDK_ROOT}" -name sdkmanager -type f 2>/dev/null | head -n 1)
+          [ -n "$SDKM" ] && yes | "$SDKM" --licenses >/dev/null 2>&1 || true
+
+      - name: Restore Android Debug Keystore
+        id: restore_keystore
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.android/debug.keystore
+          key: android-debug-keystore-${{ github.repository }}-v1
+          restore-keys: |
+            android-debug-keystore-${{ github.repository }}-
+            android-debug-keystore-v1
+            android-debug-keystore-
+
+      - name: Ensure Consistent Debug Keystore
+        id: ensure_keystore
+        run: |
+          mkdir -p "$HOME/.android"
+          echo "ANDROID_USER_HOME=$HOME/.android" >> "$GITHUB_ENV"
+          KS="$HOME/.android/debug.keystore"
+          REGEN="false"
+          if [ ! -s "$KS" ] || ! keytool -list -keystore "$KS" -storepass android >/dev/null 2>&1; then
+            rm -f "$KS"
+            if command -v keytool >/dev/null 2>&1; then
+              keytool -genkeypair -v -keystore "$KS" -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US" >/dev/null 2>&1 || true
+              REGEN="true"
+            fi
+          fi
+          echo "regenerated=$REGEN" >> "$GITHUB_OUTPUT"
+          if [ -s "$KS" ] && command -v keytool >/dev/null 2>&1; then
+            FP=$(keytool -list -v -keystore "$KS" -storepass android -alias androiddebugkey 2>/dev/null | grep -m1 "SHA256:" || true)
+            echo "Debug keystore ready: $FP"
+          fi
+
+      - name: Save Android Debug Keystore
+        if: always() && (steps.restore_keystore.outputs.cache-hit != 'true' || steps.ensure_keystore.outputs.regenerated == 'true')
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.android/debug.keystore
+          key: android-debug-keystore-${{ github.repository }}-v1
+
+      - name: Build Android WebView Debug APK
+        run: |
+          rm -f local.properties
+          if command -v node >/dev/null 2>&1; then
+            TARGET_APP_ID="com.autoapk.moduleflowstudiogithub" node <<'EOF' || true
+          const fs = require('fs');
+          const path = require('path');
+          const targetId = (process.env.TARGET_APP_ID || '').trim();
+          const validId = /^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+$/.test(targetId);
+          const runNum = parseInt(process.env.GITHUB_RUN_NUMBER || '0', 10);
+          const epochMin = Math.floor(Date.now() / 60000);
+          const minVer = Math.max(epochMin, Number.isFinite(runNum) && runNum > 0 ? runNum : 1);
+          const INT_MAX = 2147483647;
+          const stripComments = s => s.replace(/\/\*[\s\S]*?\*\/|\/\/[^\r\n]*/g, m => ' '.repeat(m.length));
+          let resolvedBuildNum = minVer;
+          if (fs.existsSync('pubspec.yaml')) {
+            const pub = fs.readFileSync('pubspec.yaml', 'utf8');
+            const pm = pub.match(/^version:\s*[^\s+]+\+(\d+)/m);
+            if (pm) {
+              const curPub = parseInt(pm[1], 10);
+              if (Number.isFinite(curPub)) {
+                resolvedBuildNum = curPub >= INT_MAX ? curPub : Math.min(INT_MAX, Math.max(curPub + 1, minVer));
+              }
+            }
+          }
+          const gradleFiles = ['android/app/build.gradle', 'android/app/build.gradle.kts', 'app/build.gradle', 'app/build.gradle.kts', 'build.gradle', 'build.gradle.kts'];
+          let oldId = '';
+          for (const gf of gradleFiles) {
+            if (!fs.existsSync(gf)) continue;
+            let src = fs.readFileSync(gf, 'utf8');
+            const stripped = stripComments(src);
+            let changed = false;
+            if (/storeFile\s+(?:file\s*\()?\s*["'](?:[A-Za-z]:\\|\/Users\/)/.test(stripped)) {
+              console.log('::warning::Hardcoded local signing storeFile detected in ' + gf + ' — update compatibility may require matching debug.keystore.');
+            }
+            if (validId) {
+              const am = stripped.match(/\bapplicationId\s*(?:=|\s)\s*["']([A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)+)["']/);
+              const nm = stripped.match(/\bnamespace\s*(?:=|\s)\s*["']([A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)+)["']/);
+              const detected = (am && am[1]) || (nm && nm[1]) || '';
+              if (detected && !oldId) oldId = detected;
+              if (am) {
+                const escAm = am[1].replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+                let replacedAny = false;
+                src = src.replace(new RegExp('(\\/\\*[\\s\\S]*?\\*\\/|\\/\\/[^\\r\\n]*)|(\\bapplicationId\\s*(?:=|\\s)\\s*["\x27])' + escAm + '(["\x27])', 'g'), (full, cmt, p1, p2) => {
+                  if (cmt) return cmt;
+                  if (am[1] === targetId) return full;
+                  replacedAny = true;
+                  return p1 + targetId + p2;
+                });
+                if (replacedAny) changed = true;
+              } else if (/\bdefaultConfig\s*\{/.test(stripped)) {
+                const assign = gf.endsWith('.kts') ? ('applicationId = "' + targetId + '"') : ('applicationId "' + targetId + '"');
+                let inserted = false;
+                src = src.replace(/(\/\*[\s\S]*?\*\/|\/\/[^\r\n]*)|(\bdefaultConfig\s*\{)/g, (full, cmt, dc) => {
+                  if (cmt) return cmt;
+                  if (!inserted) {
+                    inserted = true;
+                    changed = true;
+                    return dc + '\n        ' + assign;
+                  }
+                  return full;
+                });
+              }
+            }
+            const curStripped = stripComments(src);
+            const vm = curStripped.match(/\bversionCode\s*(?:=|\s)\s*(\d+)\b/);
+            if (vm) {
+              const curVer = parseInt(vm[1], 10);
+              const nextVer = curVer >= INT_MAX ? curVer : Math.min(INT_MAX, Math.max(curVer + 1, minVer));
+              if (nextVer > curVer) {
+                let bumped = false;
+                src = src.replace(/(\/\*[\s\S]*?\*\/|\/\/[^\r\n]*)|(\bversionCode\s*(?:=|\s)\s*)(\d+)\b/g, (full, cmt, p1) => {
+                  if (cmt) return cmt;
+                  if (!bumped) {
+                    bumped = true;
+                    changed = true;
+                    return p1 + nextVer;
+                  }
+                  return full;
+                });
+                resolvedBuildNum = Math.max(resolvedBuildNum, nextVer);
+              } else {
+                resolvedBuildNum = Math.max(resolvedBuildNum, curVer);
+              }
+            }
+            if (changed) fs.writeFileSync(gf, src);
+          }
+          if (process.env.GITHUB_ENV) {
+            fs.appendFileSync(process.env.GITHUB_ENV, 'AUTOAPK_BUILD_NUMBER=' + Math.min(INT_MAX, resolvedBuildNum) + '\n');
+          }
+          console.log('[AutoApkBuilder] appId=' + (validId ? targetId : '(original)') + ' versionCode=' + Math.min(INT_MAX, resolvedBuildNum));
+          if (validId && oldId && oldId !== targetId) {
+            const esc = oldId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+            const exactOrPrefix = new RegExp('^' + esc + '(\\..+)?$');
+            const walk = dir => {
+              if (!fs.existsSync(dir)) return;
+              for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+                const full = path.join(dir, ent.name);
+                if (ent.isDirectory()) {
+                  const lowDir = ent.name.toLowerCase();
+                  if (lowDir === 'build' || lowDir === 'node_modules' || lowDir === '.git' || lowDir === 'test' || lowDir === 'androidtest') continue;
+                  walk(full);
+                } else if (ent.name === 'AndroidManifest.xml') {
+                  let x = fs.readFileSync(full, 'utf8');
+                  const orig = x;
+                  x = x.replace(/(<manifest\b[^>]*?)\s+android:sharedUserId\s*=\s*(?:"[^"]*"|'[^']*')/, '$1');
+                  x = x.replace(/(\bandroid:authorities\s*=\s*)(["'])([^"']+)\2/g, (_, p, q, v) => p + q + v.split(';').map(s => {
+                    const t = s.trim();
+                    return exactOrPrefix.test(t) ? t.replace(new RegExp('^' + esc), targetId) : s;
+                  }).join(';') + q);
+                  x = x.replace(new RegExp('(<(?:uses-)?permission\\b[^>]*\\bandroid:name\\s*=\\s*["\x27])' + esc + '((?:\\.[^"\x27]*)?["\x27])', 'g'), '$1' + targetId + '$2');
+                  if (x !== orig) fs.writeFileSync(full, x);
+                }
+              }
+            };
+            walk('android/app/src');
+            walk('app/src');
+          }
+          EOF
+          fi
+          GLOG="${GITHUB_WORKSPACE:-$PWD}/gradle_build.log"
+          touch "$GLOG"
+          set -o pipefail
+          if ! gradle assembleDebug --no-daemon 2>&1 | tee -a "$GLOG"; then
+            echo "::error::Gradle build failed. Summary below:"
+            SUMMARY=$(grep -E "FAILURE:|What went wrong:|^[[:space:]]*> |Caused by:|error:|Could not |Task '.*' not found|Unsupported|Incompatible|SDK location" "$GLOG" | tail -n 30)
+            if [ -n "$SUMMARY" ]; then echo "$SUMMARY"; else tail -n 30 "$GLOG"; fi
+            exit 1
+          fi
+
+      - name: Prepare Named APK
+        run: |
+          mkdir -p ./apk-out
+          APK_FILE=$(find . -type f -path "*/build/outputs/apk/debug/*.apk" ! -name "*-androidTest.apk" ! -name "*-unsigned.apk" | sort | head -n 1)
+          if [ -z "$APK_FILE" ]; then echo "::error::APK file not found after build"; exit 1; fi
+          cp -f "$APK_FILE" "./apk-out/moduleflow-studio-github.apk" && cp -f "$APK_FILE" "./moduleflow-studio-github.apk"
+
+      - name: Upload Build Failure Log
+        if: failure()
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-failure-log
+          if-no-files-found: ignore
+          path: gradle_build.log
+
+      - name: Upload APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: app-debug-apk
+          if-no-files-found: error
+          path: ./apk-out/*.apk
+
+      - name: Publish APK to GitHub Release
+        if: success()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [ -f "./moduleflow-studio-github.apk" ]; then
+            if gh release view latest >/dev/null 2>&1; then
+              gh release upload latest "./moduleflow-studio-github.apk" --clobber || true
+            else
+              gh release create latest "./moduleflow-studio-github.apk" --title "Latest Debug APK" --notes "Built automatically by AutoApkBuilder" || true
+            fi
+          fi
